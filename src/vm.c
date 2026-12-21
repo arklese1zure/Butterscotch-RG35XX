@@ -1,4 +1,5 @@
 #include "vm.h"
+#include "perf_opts.h"
 #include "vm_builtins.h"
 #include "instance.h"
 #include "runner.h"
@@ -473,10 +474,17 @@ static uint32_t resolveLocalSlot(VMContext* ctx, int32_t varID) {
     // Grow this frame's localVars window to cover `slot` whether the entry is pre-existing or freshly allocated.
     // Pre-existing entries can still be past ctx->localVarCount if a nested call to the same code extended the slot map while the outer frame was suspended (the outer frame's localVarCount is captured at call entry and doesn't follow later growth).
     if (slot >= ctx->localVarCount) {
-        RValue* resizedLocalVars = (RValue *)safeCalloc(slot + 1, sizeof(RValue));
-        memcpy(resizedLocalVars, ctx->localVars, sizeof(RValue) * ctx->localVarCount);
-        free(ctx->localVars);
-        ctx->localVars = resizedLocalVars;
+        if (ctx->localVarsOnStack && slot < VM_MAX_STACK_LOCALS) {
+            // --opt 8: the C-stack scratch has room; just clear the new slots.
+            memset(ctx->localVars + ctx->localVarCount, 0, sizeof(RValue) * (slot + 1 - ctx->localVarCount));
+        } else {
+            RValue* resizedLocalVars = (RValue *)safeCalloc(slot + 1, sizeof(RValue));
+            if (ctx->localVarCount > 0)
+                memcpy(resizedLocalVars, ctx->localVars, sizeof(RValue) * ctx->localVarCount);
+            if (!ctx->localVarsOnStack) free(ctx->localVars);
+            ctx->localVars = resizedLocalVars;
+            ctx->localVarsOnStack = false;
+        }
         ctx->localVarCount = slot + 1;
     }
     return slot;
@@ -647,14 +655,22 @@ static inline bool VM_ensureScriptArg(VMContext* ctx, int32_t writeIndex) {
     if (writeIndex < 0) return false;
     if (writeIndex < ctx->scriptArgCount) return true;
 
+    if (ctx->scriptArgsOnStack && writeIndex < VM_MAX_STACK_ARGS) {
+        // --opt 8: the C-stack scratch has room; just clear the new slots.
+        memset(ctx->scriptArgs + ctx->scriptArgCount, 0, (size_t) (writeIndex + 1 - ctx->scriptArgCount) * sizeof(RValue));
+        ctx->scriptArgCount = writeIndex + 1;
+        return true;
+    }
+
     RValue* newScriptArgs = (RValue *)safeCalloc(writeIndex + 1, sizeof(RValue));
 
     if (ctx->scriptArgCount > 0) {
         memcpy(newScriptArgs, ctx->scriptArgs, ctx->scriptArgCount * sizeof(RValue));
-        free(ctx->scriptArgs);
+        if (!ctx->scriptArgsOnStack) free(ctx->scriptArgs);
     }
 
     ctx->scriptArgs = newScriptArgs;
+    ctx->scriptArgsOnStack = false;
     ctx->scriptArgCount = writeIndex + 1;
     return true;
 }
@@ -1631,23 +1647,39 @@ static void handleMod(VMContext* ctx, uint32_t instr) {
     stackPushTyped(ctx, RValue_makeReal(result), instrType2(instr));
 }
 
-#define SIMPLE_BYTECODE_BITWISE_OPERATION(op) \
-    int32_t b = stackPopInt32(ctx); \
-    int32_t a = stackPopInt32(ctx); \
-    int32_t result = a op b; \
-    stackPushTyped(ctx, RValue_makeInt32(result), instrType2(instr))
+/**
+ * @brief Tells whether a bitwise opcode must run on 64 bits (GameMaker int64).
+ *
+ * @param instr Bytecode instruction (its operand types are checked).
+ * @param a     Left operand.
+ * @param b     Right operand.
+ * @return true when either type is int64, so the result must not be truncated to 32 bits.
+ */
+static bool wideIntegerOperation(uint32_t instr, RValue a, RValue b) {
+    return instrType1(instr) == GML_TYPE_INT64 || instrType2(instr) == GML_TYPE_INT64 ||
+           a.type == RVALUE_INT64 || b.type == RVALUE_INT64;
+}
+
+#define BYTECODE_BITWISE_OPERATION(op) \
+    RValue b = stackPop(ctx), a = stackPop(ctx); \
+    bool wide = wideIntegerOperation(instr, a, b); \
+    RValue result = wide ? RValue_makeInt64(RValue_toInt64(a) op RValue_toInt64(b)) : \
+                          RValue_makeInt32(RValue_toInt32(a) op RValue_toInt32(b)); \
+    RValue_free(&a); RValue_free(&b); \
+    stackPushTyped(ctx, result, instrType2(instr))
 
 static void handleAnd(VMContext* ctx, uint32_t instr) {
-    SIMPLE_BYTECODE_BITWISE_OPERATION(&);
+    BYTECODE_BITWISE_OPERATION(&);
 }
 
 static void handleOr(VMContext* ctx, uint32_t instr) {
-    SIMPLE_BYTECODE_BITWISE_OPERATION(|);
+    BYTECODE_BITWISE_OPERATION(|);
 }
 
 static void handleXor(VMContext* ctx, uint32_t instr) {
-    SIMPLE_BYTECODE_BITWISE_OPERATION(^);
+    BYTECODE_BITWISE_OPERATION(^);
 }
+#undef BYTECODE_BITWISE_OPERATION
 
 static void handleNeg(VMContext* ctx, uint32_t instr) {
     RValue a = stackPop(ctx);
@@ -1657,26 +1689,50 @@ static void handleNeg(VMContext* ctx, uint32_t instr) {
 }
 
 static void handleNot(VMContext* ctx, uint32_t instr) {
-    uint8_t resultType = instrType1(instr);
-    int32_t a = stackPopInt32(ctx);
-    if (GML_TYPE_BOOL == resultType) {
-        // Logical NOT: compiler emits this for the ! operator on boolean expressions
-        int32_t result = (a == 0) ? 1 : 0;
-        stackPushTyped(ctx, RValue_makeBool(result != 0), resultType);
-    } else {
-        // Bitwise NOT: used for ~ operator on integer types
-        int32_t result = ~a;
-        stackPushTyped(ctx, RValue_makeInt32(result), resultType);
-    }
+    uint8_t type = instrType1(instr);
+    RValue a = stackPop(ctx), result;
+    if (type == GML_TYPE_BOOL) result = RValue_makeBool(!RValue_toBool(a));
+    else if (type == GML_TYPE_INT64 || a.type == RVALUE_INT64)
+        result = RValue_makeInt64(~RValue_toInt64(a));
+    else result = RValue_makeInt32(~RValue_toInt32(a));
+    RValue_free(&a);
+    stackPushTyped(ctx, result, type);
 }
 
 static void handleShl(VMContext* ctx, uint32_t instr) {
-    SIMPLE_BYTECODE_BITWISE_OPERATION(<<);
+    RValue b = stackPop(ctx), a = stackPop(ctx), result;
+    if (wideIntegerOperation(instr, a, b)) {
+        uint64_t bits = (uint64_t)RValue_toInt64(a);
+        unsigned shift = (unsigned)RValue_toInt64(b) & 63u;
+        result = RValue_makeInt64((int64_t)(bits << shift));
+    } else {
+        uint32_t bits = (uint32_t)RValue_toInt32(a);
+        unsigned shift = (unsigned)RValue_toInt32(b) & 31u;
+        result = RValue_makeInt32((int32_t)(bits << shift));
+    }
+    RValue_free(&a); RValue_free(&b);
+    stackPushTyped(ctx, result, instrType2(instr));
 }
 
 static void handleShr(VMContext* ctx, uint32_t instr) {
-    SIMPLE_BYTECODE_BITWISE_OPERATION(>>);
+    RValue b = stackPop(ctx), a = stackPop(ctx), result;
+    if (wideIntegerOperation(instr, a, b)) {
+        int64_t value = RValue_toInt64(a);
+        unsigned shift = (unsigned)RValue_toInt64(b) & 63u;
+        uint64_t bits = (uint64_t)value >> shift;
+        if (value < 0 && shift) bits |= UINT64_MAX << (64u - shift);
+        result = RValue_makeInt64((int64_t)bits);
+    } else {
+        int32_t value = RValue_toInt32(a);
+        unsigned shift = (unsigned)RValue_toInt32(b) & 31u;
+        uint32_t bits = (uint32_t)value >> shift;
+        if (value < 0 && shift) bits |= UINT32_MAX << (32u - shift);
+        result = RValue_makeInt32((int32_t)bits);
+    }
+    RValue_free(&a); RValue_free(&b);
+    stackPushTyped(ctx, result, instrType2(instr));
 }
+
 
 static void handleConv(VMContext* ctx, uint8_t srcType, uint8_t dstType, uint8_t convKey) {
     RValue val = stackPop(ctx);
@@ -3124,7 +3180,7 @@ static RValue executeLoop(VMContext* ctx) {
                 uint8_t bType = slotB->type;
                 if ((aType == RVALUE_INT32 || aType == RVALUE_REAL) && (bType == RVALUE_INT32 || bType == RVALUE_REAL)) {
                     if (aType == RVALUE_INT32 && bType == RVALUE_INT32) {
-                        slotA->int32 = slotA->int32 + slotB->int32;
+                        slotA->int32 = (int32_t)((uint32_t)slotA->int32 + (uint32_t)slotB->int32);
                     } else {
                         // Read both operands as locals before writing back, since the union means
                         // slotA->real and slotA->int32 share storage.
@@ -3145,7 +3201,7 @@ static RValue executeLoop(VMContext* ctx) {
                     }
 #ifndef NO_RVALUE_INT64
                     if (a.type == RVALUE_INT64 && b.type == RVALUE_INT64) {
-                        stackPushTyped(ctx, RValue_makeInt64(a.int64 + b.int64), resultType);
+                        stackPushTyped(ctx, RValue_makeInt64((int64_t)((uint64_t)a.int64 + (uint64_t)b.int64)), resultType);
                         break;
                     }
 #endif
@@ -3163,7 +3219,7 @@ static RValue executeLoop(VMContext* ctx) {
                 uint8_t bType = slotB->type;
                 if ((aType == RVALUE_INT32 || aType == RVALUE_REAL) && (bType == RVALUE_INT32 || bType == RVALUE_REAL)) {
                     if (aType == RVALUE_INT32 && bType == RVALUE_INT32) {
-                        slotA->int32 = slotA->int32 - slotB->int32;
+                        slotA->int32 = (int32_t)((uint32_t)slotA->int32 - (uint32_t)slotB->int32);
                     } else {
                         GMLReal aVal = (aType == RVALUE_INT32) ? (GMLReal) slotA->int32 : slotA->real;
                         GMLReal bVal = (bType == RVALUE_INT32) ? (GMLReal) slotB->int32 : slotB->real;
@@ -3178,7 +3234,7 @@ static RValue executeLoop(VMContext* ctx) {
                     RValue a = stackPop(ctx);
 #ifndef NO_RVALUE_INT64
                     if (a.type == RVALUE_INT64 && b.type == RVALUE_INT64) {
-                        stackPushTyped(ctx, RValue_makeInt64(a.int64 - b.int64), resultType);
+                        stackPushTyped(ctx, RValue_makeInt64((int64_t)((uint64_t)a.int64 - (uint64_t)b.int64)), resultType);
                         break;
                     }
 #endif
@@ -3196,7 +3252,7 @@ static RValue executeLoop(VMContext* ctx) {
                 uint8_t bType = slotB->type;
                 if ((aType == RVALUE_INT32 || aType == RVALUE_REAL) && (bType == RVALUE_INT32 || bType == RVALUE_REAL)) {
                     if (aType == RVALUE_INT32 && bType == RVALUE_INT32) {
-                        slotA->int32 = slotA->int32 * slotB->int32;
+                        slotA->int32 = (int32_t)((uint32_t)slotA->int32 * (uint32_t)slotB->int32);
                     } else {
                         GMLReal aVal = (aType == RVALUE_INT32) ? (GMLReal) slotA->int32 : slotA->real;
                         GMLReal bVal = (bType == RVALUE_INT32) ? (GMLReal) slotB->int32 : slotB->real;
@@ -3215,7 +3271,7 @@ static RValue executeLoop(VMContext* ctx) {
                     }
 #ifndef NO_RVALUE_INT64
                     if (a.type == RVALUE_INT64 && b.type == RVALUE_INT64) {
-                        stackPushTyped(ctx, RValue_makeInt64(a.int64 * b.int64), resultType);
+                        stackPushTyped(ctx, RValue_makeInt64((int64_t)((uint64_t)a.int64 * (uint64_t)b.int64)), resultType);
                         break;
                     }
 #endif
@@ -3744,9 +3800,11 @@ void VM_reset(VMContext* ctx) {
     ctx->currentEventObjectIndex = -1;
     ctx->scriptArgs = nullptr;
     ctx->scriptArgCount = 0;
+    ctx->scriptArgsOnStack = false;
     ctx->currentCodeName = nullptr;
     ctx->localVars = nullptr;
     ctx->localVarCount = 0;
+    ctx->localVarsOnStack = false;
     ctx->currentCodeLocalsSlotMap = nullptr;
     ctx->actionRelativeFlag = false;
 
@@ -3796,6 +3854,28 @@ static uint32_t computeLocalsCount(VMContext* ctx, CodeEntry* code) {
     }
 }
 
+/**
+ * @brief Gives the frame being entered its local variable storage.
+ *
+ * With --opt 8 (PERF_OPT_STACK_LOCALS) and at most VM_MAX_STACK_LOCALS locals, the caller's C-stack scratch
+ * array is used (no malloc/free per call); otherwise a zeroed heap array, as before. Locals that grow past the
+ * scratch later move to the heap (see resolveLocalSlot).
+ *
+ * @param ctx     VM context.
+ * @param scratch C-stack array of VM_MAX_STACK_LOCALS values owned by the calling frame.
+ * @param count   Number of locals the code needs.
+ */
+static void beginCodeLocals(VMContext* ctx, RValue* scratch, uint32_t count) {
+    ctx->localVarsOnStack = PerfOpt_on(PERF_OPT_STACK_LOCALS) && count <= VM_MAX_STACK_LOCALS;
+    if (ctx->localVarsOnStack) {
+        if (count > 0) memset(scratch, 0, count * sizeof(RValue));
+        ctx->localVars = scratch;
+    } else {
+        ctx->localVars = (RValue *)safeCalloc(count, sizeof(RValue));
+    }
+    ctx->localVarCount = count;
+}
+
 RValue VM_executeCode(VMContext* ctx, int32_t codeIndex) {
     require(codeIndex >= 0 && ctx->dataWin->code.count > (uint32_t) codeIndex);
     CodeEntry* code = &ctx->dataWin->code.entries[codeIndex];
@@ -3808,10 +3888,8 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex) {
 
     setCurrentCodeLocalsSlotMap(ctx);
 
-    uint32_t localsCount = computeLocalsCount(ctx, code);
-    RValue* localVars = (RValue *)safeCalloc(localsCount, sizeof(RValue));
-    ctx->localVars = localVars;
-    ctx->localVarCount = localsCount;
+    RValue localScratch[VM_MAX_STACK_LOCALS];
+    beginCodeLocals(ctx, localScratch, computeLocalsCount(ctx, code));
 
     // Reset stack for top-level execution
     ctx->stack.top = 0;
@@ -3834,9 +3912,10 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex) {
     repeat(ctx->localVarCount, i) {
         RValue_free(&ctx->localVars[i]);
     }
-    free(ctx->localVars);
+    if (!ctx->localVarsOnStack) free(ctx->localVars);
     ctx->localVars = nullptr;
     ctx->localVarCount = 0;
+    ctx->localVarsOnStack = false;
 
     // Reset all values in the stack (see issue #137)
     // Keep in mind that recent GameMaker versions do seem to emit Pop/Popz when exiting loops (example: when using a repeat + return) but older versions DO need it
@@ -3864,6 +3943,8 @@ RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t
     frame.savedCodeLocalsSlotMap = ctx->currentCodeLocalsSlotMap;
     frame.savedScriptArgs = ctx->scriptArgs;
     frame.savedScriptArgCount = ctx->scriptArgCount;
+    frame.savedLocalsOnStack = ctx->localVarsOnStack;
+    frame.savedScriptArgsOnStack = ctx->scriptArgsOnStack;
     frame.savedCurrentCodeIndex = ctx->currentCodeIndex;
     frame.parent = ctx->callStack;
     ctx->callStack = &frame;
@@ -3880,16 +3961,26 @@ RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t
 
     setCurrentCodeLocalsSlotMap(ctx);
 
-    uint32_t localsCount = computeLocalsCount(ctx, code);
-    RValue* localVars = (RValue *)safeCalloc(localsCount, sizeof(RValue));
-    ctx->localVars = localVars;
-    ctx->localVarCount = localsCount;
+    RValue localScratch[VM_MAX_STACK_LOCALS];
+    beginCodeLocals(ctx, localScratch, computeLocalsCount(ctx, code));
 
     // Store arguments in scriptArgs (mirrors GMS 1.4's global argument stack).
     // Callee takes an INDEPENDENT reference for strings (strdup) and arrays (incRef) so
     // the caller's original args remain valid and owner-tracked by the caller.
+    RValue argumentScratch[VM_MAX_STACK_ARGS];
     RValue* scriptArgs = nullptr;
-    if (argCount > 0 && args != nullptr) {
+    ctx->scriptArgsOnStack = PerfOpt_on(PERF_OPT_STACK_LOCALS) && argCount <= VM_MAX_STACK_ARGS;
+    if (ctx->scriptArgsOnStack) {
+        // --opt 8: arguments in the C-stack scratch (zeroed when the caller passed none).
+        scriptArgs = argumentScratch;
+        if (argCount > 0) {
+            if (args != nullptr) {
+                repeat(argCount, argIdx) scriptArgs[argIdx] = RValue_makeIndependent(args[argIdx]);
+            } else {
+                memset(scriptArgs, 0, (size_t) argCount * sizeof(RValue));
+            }
+        }
+    } else if (argCount > 0 && args != nullptr) {
         scriptArgs = (RValue *)safeCalloc(argCount, sizeof(RValue));
         repeat(argCount, argIdx) {
             RValue argCopy = RValue_makeIndependent(args[argIdx]);
@@ -3927,7 +4018,7 @@ RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t
         RValue_free(&ctx->localVars[i]);
     }
 
-    free(ctx->localVars);
+    if (!ctx->localVarsOnStack) free(ctx->localVars);
 
     // Free callee script args
     {
@@ -3936,10 +4027,12 @@ RValue VM_callCodeIndex(VMContext* ctx, int32_t codeIndex, RValue* args, int32_t
     }
     }
 
-    free(ctx->scriptArgs);
+    if (!ctx->scriptArgsOnStack) free(ctx->scriptArgs);
 
     ctx->localVars = saved->savedLocals;
     ctx->localVarCount = saved->savedLocalsCount;
+    ctx->localVarsOnStack = saved->savedLocalsOnStack;
+    ctx->scriptArgsOnStack = saved->savedScriptArgsOnStack;
     ctx->currentCodeLocalsSlotMap = saved->savedCodeLocalsSlotMap;
     ctx->scriptArgs = saved->savedScriptArgs;
     ctx->scriptArgCount = saved->savedScriptArgCount;

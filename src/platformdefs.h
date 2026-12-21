@@ -132,6 +132,10 @@ typedef struct {
     bool opcodeProfiler;
 #endif
     bool disableLogColours;
+    bool screenFilterLinear; // --filter linear: soft final scale (minarch's Soft); nearest by default
+    int aspectMode; // --aspect: 0 keep, 1 integer, 2 crop, 3 fullscreen (GLAspectMode order)
+    uint32_t perfOpts; // --opt <mask>: PERF_OPT_* bits (perf_opts.h), 0 by default
+    bool noShaders; // --no-shaders: report shaders as unsupported, so games take their own no-shader path
 #if defined(ENABLE_LEGACY_GL) || defined(ENABLE_MODERN_GL)
     enum GlTextureFormat glTextureFormat;
     enum GlSurfaceFormat glSurfaceFormat;

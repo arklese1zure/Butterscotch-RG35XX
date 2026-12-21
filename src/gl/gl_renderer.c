@@ -235,13 +235,35 @@ static GLuint compileShader(GLenum type, const char* source, bool* ok) {
     return shader;
 }
 
+/**
+ * @brief Maps a vertex attribute name to the batch VBO slot that feeds it.
+ *
+ * The batch VBO always has position in slot 0, colour in slot 1 and texture coordinate in slot 2
+ * (see the glVertexAttribPointer calls). GameMaker shaders only list the attributes they actually
+ * declare, so a shader without in_Colour has in_TextureCoord second; binding by list index put it
+ * on the colour slot and every pixel sampled the same texel (UFO50's palette shaders drew black).
+ *
+ * @param attributeName Attribute name from the shader (GameMaker or the default shader's).
+ * @return The VBO slot (0-2), or -1 when the batch has no data for this attribute.
+ */
+static int32_t batchAttributeSlot(const char* attributeName) {
+    if (strcmp(attributeName, "in_Position") == 0 || strcmp(attributeName, "aPos") == 0) return 0;
+    if (strcmp(attributeName, "in_Colour") == 0 || strcmp(attributeName, "in_Colour0") == 0 || strcmp(attributeName, "aColor") == 0) return 1;
+    if (strcmp(attributeName, "in_TextureCoord") == 0 || strcmp(attributeName, "in_TextureCoord0") == 0 || strcmp(attributeName, "aTexCoord") == 0) return 2;
+    return -1;
+}
+
 static GLuint linkProgram(const char* name, uint32_t vertexAttributeCount, const char** vertexAttributes, GLuint vertShader, GLuint fragShader, bool *success2) {
     GLuint program = glCreateProgram();
     glAttachShader(program, vertShader);
     glAttachShader(program, fragShader);
 
+    // Attributes the batch doesn't feed (in_Normal, ...) go past the VBO slots and read the
+    // constant generic value, as they would with no buffer bound.
+    GLuint nextUnfedSlot = 3;
     repeat(vertexAttributeCount, i) {
-        glBindAttribLocation(program, i, vertexAttributes[i]);
+        int32_t slot = batchAttributeSlot(vertexAttributes[i]);
+        glBindAttribLocation(program, slot >= 0 ? (GLuint) slot : nextUnfedSlot++, vertexAttributes[i]);
     }
 
     glLinkProgram(program);
@@ -954,6 +976,48 @@ static void glBeginFrame(Renderer* renderer, int32_t gameW, int32_t gameH, int32
     GLCommon_beginFrame(gl, gameW, gameH, windowW, windowH);
 }
 
+/**
+ * @brief World-space AABB visible through the current world-view-projection matrix (tile culling, --opt 2).
+ *
+ * The four clip-space corners are taken back to world space with the inverse matrix, plus a 2-unit margin for
+ * rounding. The result is cached and only recomputed when the matrix changes (views, surfaces, camera_apply).
+ *
+ * @param renderer The GL renderer.
+ * @param left     Out: smallest visible world X.
+ * @param top      Out: smallest visible world Y.
+ * @param right    Out: largest visible world X.
+ * @param bottom   Out: largest visible world Y.
+ * @return false when the projection is not a 2D affine one (then nothing is culled).
+ */
+static bool glGetRasterBounds(Renderer* renderer, float* left, float* top, float* right, float* bottom) {
+    static Matrix4f cachedMatrix;
+    static bool cachedValid = false, cachedResult = false;
+    static float cached[4];
+    const Matrix4f* wvp = &renderer->gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION];
+    if (!cachedValid || memcmp(&cachedMatrix, wvp, sizeof(Matrix4f)) != 0) {
+        cachedMatrix = *wvp;
+        cachedValid = true;
+        Matrix4f inverse;
+        cachedResult = Matrix4f_isAffine2D(wvp) && Matrix4f_inverse(&inverse, wvp);
+        if (cachedResult) {
+            static const float ndcCorners[4][2] = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, 1.0f}};
+            repeat(4, i) {
+                float wx, wy;
+                Matrix4f_transformPoint(&inverse, ndcCorners[i][0], ndcCorners[i][1], &wx, &wy);
+                if (i == 0 || wx < cached[0]) cached[0] = wx;
+                if (i == 0 || wy < cached[1]) cached[1] = wy;
+                if (i == 0 || wx > cached[2]) cached[2] = wx;
+                if (i == 0 || wy > cached[3]) cached[3] = wy;
+            }
+            cached[0] -= 2.0f; cached[1] -= 2.0f; cached[2] += 2.0f; cached[3] += 2.0f;
+            cachedResult = isfinite(cached[0]) && isfinite(cached[1]) && isfinite(cached[2]) && isfinite(cached[3]);
+        }
+    }
+    if (!cachedResult) return false;
+    *left = cached[0]; *top = cached[1]; *right = cached[2]; *bottom = cached[3];
+    return true;
+}
+
 static void glBeginView(Renderer* renderer, MAYBE_UNUSED int32_t viewX, MAYBE_UNUSED int32_t viewY, MAYBE_UNUSED int32_t viewW, MAYBE_UNUSED int32_t viewH, int32_t portX, int32_t portY, int32_t portW, int32_t portH, MAYBE_UNUSED float viewAngle) {
     GLModernRenderer* modernGl = (GLModernRenderer*) renderer;
     modernGl->batchCount = 0;
@@ -1043,8 +1107,16 @@ static void glEndFrameEnd(Renderer* renderer) {
         float scaleX = (float)(ex - sx) / (float)gl->gameW;
         float scaleY = (float)(ey - sy) / (float)gl->gameH;
 
+        // The final scale uses the --filter choice; the surface gets the game's own filter back afterwards.
+        flushBatch(gl);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, gl->surfaceTexture[appId]);
+        GLCommon_applyTexFilter(GLCommon_getScreenFilter());
         renderer->vtable->drawSurface(renderer, appId, 0, 0, gl->gameW, gl->gameH, (float)sx, (float)sy, scaleX, scaleY, 0.0f, 0xFFFFFF, 1.0f);
         flushBatch(gl);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, gl->surfaceTexture[appId]);
+        GLCommon_applyTexFilter(renderer->texFilter);
 
         glEnable(GL_BLEND);
         if (scissorWasEnabled) glEnable(GL_SCISSOR_TEST);
@@ -3485,6 +3557,7 @@ Renderer* GLRenderer_create(void) {
     glVtable.gpuSetFog = glGpuSetFog;
     glVtable.gpuGetBlendEnable = glGpuGetBlendEnable;
     glVtable.drawTile = nullptr;
+    glVtable.getRasterBounds = glGetRasterBounds;
     glVtable.drawSpriteTiled = glDrawSpriteTiled;
     glVtable.createSurface = glCreateSurface;
     glVtable.surfaceExists = glSurfaceExists;

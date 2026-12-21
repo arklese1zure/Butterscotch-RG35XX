@@ -6,6 +6,7 @@
 #include "stdio_compat.h"
 #include "math_compat.h"
 #include "matrix_math.h"
+#include "perf_opts.h"
 #include "data_win.h"
 #include "instance.h"
 
@@ -186,6 +187,8 @@ typedef struct {
     void (*gpuSetFog)(Renderer* renderer, bool enable, uint32_t color);
     // Optional: platform-specific tile rendering (nullptr = use default drawSpritePart path)
     void (*drawTile)(Renderer* renderer, RoomTile* tile, float offsetX, float offsetY);
+    // Optional: world-space AABB visible through the current projection (nullptr or false = unknown), used for tile culling (--opt 2)
+    bool (*getRasterBounds)(Renderer* renderer, float* left, float* top, float* right, float* bottom);
     // Optional: whether nothing in this area of the room would reach the screen.
     bool (*isAreaOffscreen)(Renderer* renderer, float x1, float y1, float x2, float y2);
     void (*drawSpriteTiled)(Renderer* renderer, int32_t tpagIndex, float originX, float originY, float x, float y, float xscale, float yscale, bool tileX, bool tileY, float roomW, float roomH, uint32_t color, float alpha);
@@ -260,6 +263,7 @@ struct Renderer {
     Runner* runner;
     Matrix4f gmlMatrices[MATRICES_MAX];
     int32_t currentShader;
+    bool shadersDisabled; // --no-shaders: shaders_are_supported() reports false whatever the backend can do
     bool texFilter;
     BlendFactors blendFactors;
     int32_t cameraCurrent;
@@ -726,6 +730,17 @@ static inline void Renderer_drawTile(Renderer* renderer, RoomTile* tile, float o
     if (renderer->vtable->drawTile != nullptr) {
         renderer->vtable->drawTile(renderer, tile, offsetX, offsetY);
         return;
+    }
+
+    // --opt 2: skip tiles that lie completely outside what the current projection can see.
+    if (PerfOpt_on(PERF_OPT_TILE_CULL) && renderer->vtable->getRasterBounds != nullptr) {
+        float left, top, right, bottom;
+        if (renderer->vtable->getRasterBounds(renderer, &left, &top, &right, &bottom)) {
+            float x1 = (float) tile->x + offsetX, y1 = (float) tile->y + offsetY;
+            float x2 = x1 + (float) tile->width * tile->scaleX;
+            float y2 = y1 + (float) tile->height * tile->scaleY;
+            if (fmaxf(x1, x2) < left || fminf(x1, x2) > right || fmaxf(y1, y2) < top || fminf(y1, y2) > bottom) return;
+        }
     }
 
     int32_t tpagIndex = Renderer_resolveObjectTPAGIndex(renderer->dataWin, tile);

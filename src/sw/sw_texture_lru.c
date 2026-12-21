@@ -2,6 +2,8 @@
 #include <string.h>
 #include "sw_renderer_private.h"
 #include "image/image_decoder.h"
+#include "runner.h"
+#include "file_system.h"
 
 static size_t swrTextureBytes(int width, int height)
 {
@@ -85,6 +87,19 @@ bool swrEnsureTextureIsLoaded(SWRenderer* swr, uint32_t pageId)
     {
         if (!txtr->blobData) {
             DataWin_loadTxtrIfNeeded(dw, pageId);
+        }
+        // A page kept outside data.win (GameMaker 2022+ texture groups loaded from disk, e.g. UFO 50's
+        // Textures/*.yytex), read through the game's file system as the GL renderer does. Freed after decoding.
+        if (!txtr->blobData && txtr->externalPath && swr->base.runner) {
+            uint8_t* externalData = NULL;
+            int32_t externalSize = 0;
+            swr->base.runner->fileSystem->vtable->readFileBinary(swr->base.runner->fileSystem, txtr->externalPath,
+                                                                &externalData, &externalSize);
+            if (externalData) {
+                txtr->blobData = externalData;
+                txtr->blobSize = (uint32_t) externalSize;
+                txtr->mapped = false;
+            }
         }
         
         if (txtr->blobData) {

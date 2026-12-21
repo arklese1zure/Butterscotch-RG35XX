@@ -1,4 +1,5 @@
 #include "runner.h"
+#include "perf_opts.h"
 #include "physics/physics.h"
 #include "data_win.h"
 #include "instance.h"
@@ -77,7 +78,42 @@ void Runner_updateCameraViewSimple(GMLCamera* camera) {
 // Resolves the handler for (objectIndex, eventType, eventSubtype) via the precomputed ResolvedEventTable.
 // Returns the CODE chunk handler id, or -1 if the object does not respond.
 // If outOwnerObjectIndex is non-null, it is set to the resolved owner objectIndex (-1 if not found).
+uint32_t g_perfOpts = 0;
+
+/**
+ * @brief Bit of a draw phase in Runner.objectDrawMask.
+ *
+ * @param subtype Draw event subtype (DRAW_NORMAL, DRAW_GUI, DRAW_BEGIN..DRAW_POST).
+ * @return The phase bit, or 0 for subtypes the mask does not track.
+ */
+static uint8_t drawPhaseBit(int32_t subtype) {
+    if (subtype == DRAW_NORMAL) return 1;
+    if (subtype == DRAW_GUI) return 2;
+    if (subtype >= DRAW_BEGIN && subtype <= DRAW_POST) return (uint8_t) (1u << (subtype - DRAW_BEGIN + 2));
+    return 0;
+}
+
+/**
+ * @brief Tells whether an object (with its parents) has no handler for a draw phase (--opt bit PERF_OPT_DRAW_MASK).
+ *
+ * @param runner      Runner (objectDrawMask built at init).
+ * @param objectIndex Object to check.
+ * @param subtype     Draw event subtype.
+ * @return true only when the optimisation is on and the object surely has no handler for that phase.
+ */
+static inline bool objectLacksDrawPhase(Runner* runner, int32_t objectIndex, int32_t subtype) {
+    if (!PerfOpt_on(PERF_OPT_DRAW_MASK)) return false;
+    uint8_t bit = drawPhaseBit(subtype);
+    return bit != 0 && runner->objectDrawMask != nullptr &&
+        (uint32_t) objectIndex < runner->dataWin->objt.count &&
+        !(runner->objectDrawMask[objectIndex] & bit);
+}
+
 static int32_t findEventCodeIdAndOwner(Runner* runner, int32_t objectIndex, int32_t eventType, int32_t eventSubtype, int32_t* outOwnerObjectIndex) {
+    if (eventType == EVENT_DRAW && objectLacksDrawPhase(runner, objectIndex, eventSubtype)) {
+        if (outOwnerObjectIndex != nullptr) *outOwnerObjectIndex = -1;
+        return -1;
+    }
     int32_t slot = EventSlotMap_lookup(&runner->eventSlotMap, eventType, eventSubtype);
     if (0 > slot) {
         if (outOwnerObjectIndex != nullptr) *outOwnerObjectIndex = -1;
@@ -97,6 +133,7 @@ void Runner_addInstanceToObjectLists(Runner* runner, Instance* inst) {
     int32_t depth = 0;
     while (currentObj >= 0 && dataWin->objt.count > (uint32_t) currentObj && 32 > depth) {
         arrput(runner->instancesByObject[currentObj], inst);
+        if (runner->collisionTargetsValid != nullptr) runner->collisionTargetsValid[currentObj] = false;
         currentObj = dataWin->objt.objects[currentObj].parentId;
         depth++;
     }
@@ -126,6 +163,7 @@ void Runner_removeInstanceFromObjectLists(Runner* runner, Instance* inst) {
     int32_t depth = 0;
     while (currentObj >= 0 && dataWin->objt.count > (uint32_t) currentObj && 32 > depth) {
         removeInstanceFromList(&runner->instancesByObject[currentObj], inst);
+        if (runner->collisionTargetsValid != nullptr) runner->collisionTargetsValid[currentObj] = false;
         currentObj = dataWin->objt.objects[currentObj].parentId;
         depth++;
     }
@@ -139,6 +177,7 @@ void Runner_clearAllObjectLists(Runner* runner) {
     uint32_t count = runner->dataWin->objt.count;
     repeat(count, i) {
         arrsetlen(runner->instancesByObject[i], 0);
+        if (runner->collisionTargetsValid != nullptr) runner->collisionTargetsValid[i] = false;
         if (runner->instancesByExactObject != nullptr) {
             arrsetlen(runner->instancesByExactObject[i], 0);
         }
@@ -222,6 +261,7 @@ static void executeCode(Runner* runner, Instance* instance, int32_t codeId) {
     const char* savedCodeName = vm->currentCodeName;
     RValue* savedLocalVars = vm->localVars;
     uint32_t savedLocalVarCount = vm->localVarCount;
+    bool savedLocalVarsOnStack = vm->localVarsOnStack;
     IntIntHashMap* savedCodeLocalsSlotMap = vm->currentCodeLocalsSlotMap;
     int32_t savedCodeIndex = vm->currentCodeIndex;
     int32_t savedStackTop = vm->stack.top;
@@ -251,6 +291,7 @@ static void executeCode(Runner* runner, Instance* instance, int32_t codeId) {
     vm->currentCodeName = savedCodeName;
     vm->localVars = savedLocalVars;
     vm->localVarCount = savedLocalVarCount;
+    vm->localVarsOnStack = savedLocalVarsOnStack;
     vm->currentCodeLocalsSlotMap = savedCodeLocalsSlotMap;
     vm->currentCodeIndex = savedCodeIndex;
     vm->stack.top = savedStackTop;
@@ -747,6 +788,7 @@ static void fireDrawSubtype(Runner* runner, Drawable* drawables, int32_t drawabl
         Instance* inst = d->instance;
         if (!inst->active || !inst->visible)
             continue;
+        if (objectLacksDrawPhase(runner, inst->objectIndex, subtype)) continue;
         if (d->layerOrder != 0) {
             RuntimeLayer* layer = Runner_findRuntimeLayerById(runner, inst->layer);
             if (layer == nullptr || !layer->visible) continue;
@@ -786,8 +828,22 @@ void Runner_drawTileLayer(Runner* runner, RoomLayerTilesData* data, float layerO
     uint32_t borderY = tileset->gms2OutputBorderY;
     uint32_t columns = tileset->gms2TileColumns;
 
-    repeat(data->tilesY, ty) {
-        repeat(data->tilesX, tx) {
+    // --opt 2: only visit the cells inside the visible area (one cell of margin for rotated/flipped tiles).
+    uint32_t minTX = 0, minTY = 0, maxTX = data->tilesX, maxTY = data->tilesY;
+    Renderer* renderer = runner->renderer;
+    if (PerfOpt_on(PERF_OPT_TILE_CULL) && renderer->vtable->getRasterBounds != nullptr) {
+        float left, top, right, bottom;
+        if (renderer->vtable->getRasterBounds(renderer, &left, &top, &right, &bottom)) {
+            // Clamp in floating point before converting: views can lie outside the map.
+            minTX = (uint32_t) fminf((float) maxTX, fmaxf(0.0f, floorf((left - layerOffsetX) / (float) tileW) - 1.0f));
+            minTY = (uint32_t) fminf((float) maxTY, fmaxf(0.0f, floorf((top - layerOffsetY) / (float) tileH) - 1.0f));
+            maxTX = (uint32_t) fminf((float) maxTX, fmaxf(0.0f, ceilf((right - layerOffsetX) / (float) tileW) + 1.0f));
+            maxTY = (uint32_t) fminf((float) maxTY, fmaxf(0.0f, ceilf((bottom - layerOffsetY) / (float) tileH) + 1.0f));
+        }
+    }
+
+    for (uint32_t ty = minTY; ty < maxTY; ty++) {
+        for (uint32_t tx = minTX; tx < maxTX; tx++) {
             uint32_t cell = data->tileData[ty * data->tilesX + tx];
             uint32_t tileIndex = cell & GMS2_TILE_INDEX_MASK;
             if (tileIndex == 0) continue; // 0 = empty
@@ -1129,74 +1185,35 @@ void Runner_draw(Runner* runner) {
                     RuntimeLayerElement* layerElement = &runtimeLayer->elements[j];
                     if (layerElement->type == RuntimeLayerElementType_Background && layerElement->backgroundElement != nullptr) {
                         renderBackgroundElement(runner, layerElement->backgroundElement, roomW, roomH, layerOffsetX, layerOffsetY);
-                    } else if (layerElement->type == RuntimeLayerElementType_Tile && layerElement->tileElement != nullptr && layerElement->tileElementOwned) {
-                        if (!layerElement->visible) continue;
-                        RoomTile rt = *layerElement->tileElement;
-                        rt.alpha = layerElement->alpha;
-                        Renderer_drawTile(runner->renderer, &rt, layerOffsetX, layerOffsetY);
                     }
+                }
+
+                // Parsed and runtime-created tile elements share one draw path. Every parsed legacy tile has its own
+                // runtime element (in parsed order), so walking the elements directly honours visibility, destroyed
+                // tiles and moved elements without searching the element list for every tile (that was O(n^2), ~280 ms
+                // per frame in UFO50's Barbuta room).
+                repeat(elementCount, j) {
+                    RuntimeLayerElement* tileEl = &runtimeLayer->elements[j];
+                    if (tileEl->type != RuntimeLayerElementType_Tile || tileEl->tileElement == nullptr || !tileEl->visible) continue;
+                    RoomTile* tile = tileEl->tileElement;
+                    // Check if this tile's layer is hidden via tile_layer_hide()
+                    ptrdiff_t layerIdx = hmgeti(runner->tileLayerMap, tile->tileDepth);
+                    if (layerIdx >= 0 && !runner->tileLayerMap[layerIdx].value.visible) continue;
+                    float offsetX = 0.0f, offsetY = 0.0f;
+                    if (layerIdx >= 0) {
+                        offsetX = runner->tileLayerMap[layerIdx].value.offsetX;
+                        offsetY = runner->tileLayerMap[layerIdx].value.offsetY;
+                    }
+                    RoomTile runtimeTile = *tile;
+                    runtimeTile.alpha = tileEl->alpha;
+                    Renderer_drawTile(runner->renderer, &runtimeTile, offsetX + layerOffsetX, offsetY + layerOffsetY);
                 }
             }
 
             // Everything after this point is static/parsed layers from the Room itself
             RoomLayer* parsedLayer = Runner_findRoomLayerById(runner->currentRoom, (int32_t) runtimeLayer->id);
             if (parsedLayer != nullptr && parsedLayer->type == RoomLayerType_Assets) {
-                RoomLayerAssetsData* data = parsedLayer->assetsData;
-                size_t tileElementCount = arrlenu(runtimeLayer->elements);
-                repeat(data->legacyTileCount, j) {
-                    if (runner->renderer != nullptr) {
-                        RoomTile* tile = &data->legacyTiles[j];
-                        // Find the matching RuntimeLayerElement so we can honor per-element visibility
-                        RuntimeLayerElement* tileEl = nullptr;
-                        repeat(tileElementCount, k) {
-                            RuntimeLayerElement* candidate = &runtimeLayer->elements[k];
-                            if (candidate->type == RuntimeLayerElementType_Tile && candidate->tileElement == tile) {
-                                tileEl = candidate;
-                                break;
-                            }
-                        }
-                        if (tileEl != nullptr && !tileEl->visible) continue;
-                        // Check if this tile's layer is hidden via tile_layer_hide()
-                        ptrdiff_t layerIdx = hmgeti(runner->tileLayerMap, tile->tileDepth);
-                        if (layerIdx >= 0 && !runner->tileLayerMap[layerIdx].value.visible) continue;
-                        float offsetX = 0.0f, offsetY = 0.0f;
-                        if (layerIdx >= 0) {
-                            offsetX = runner->tileLayerMap[layerIdx].value.offsetX;
-                            offsetY = runner->tileLayerMap[layerIdx].value.offsetY;
-                        }
-
-#ifdef ENABLE_VM_TRACING
-                        // Trace tile drawing if requested
-                        if (shlen(runner->vmContext->tilesToBeTraced) > 0) {
-                            DataWin* dataWin = runner->dataWin;
-                            const char* bgName = (tile->backgroundDefinition >= 0 && dataWin->bgnd.count > (uint32_t) tile->backgroundDefinition) ? dataWin->bgnd.backgrounds[tile->backgroundDefinition].name : "<none>";
-                            const char* roomName = room->name;
-
-                            bool shouldTrace = shgeti(runner->vmContext->tilesToBeTraced, "*") != -1 || shgeti(runner->vmContext->tilesToBeTraced, bgName) != -1 || shgeti(runner->vmContext->tilesToBeTraced, roomName) != -1;
-
-                            if (shouldTrace) {
-                                int32_t tpagIndex = Renderer_resolveObjectTPAGIndex(dataWin, tile);
-                                if (tpagIndex >= 0) {
-                                    TexturePageItem* tpag = &dataWin->tpag.items[tpagIndex];
-                                    logInfo("Runner: [%s] Drawing tile #%d bg=%s(%d) tpag(srcX=%d srcY=%d srcW=%d srcH=%d tgtX=%d tgtY=%d bndW=%d bndH=%d page=%d) tile(srcX=%d srcY=%d w=%u h=%u) at pos=(%d,%d) depth=%d\n", roomName, d->tileIndex, bgName, tile->backgroundDefinition, tpag->sourceX, tpag->sourceY, tpag->sourceWidth, tpag->sourceHeight, tpag->targetX, tpag->targetY, tpag->boundingWidth, tpag->boundingHeight, tpag->texturePageId, tile->sourceX, tile->sourceY, tile->width, tile->height, tile->x, tile->y, tile->tileDepth);
-
-                                    // Warn if tile source rect exceeds TPAG content bounds
-                                    if ((uint32_t) (tile->sourceX + tile->width) > (uint32_t) tpag->sourceWidth || (uint32_t) (tile->sourceY + tile->height) > (uint32_t) tpag->sourceHeight) {
-                                        logWarn("Runner: [%s] Tile #%d source rect (%d,%d %ux%u) exceeds TPAG content bounds (%dx%d)\n", roomName, d->tileIndex, tile->sourceX, tile->sourceY, tile->width, tile->height, tpag->sourceWidth, tpag->sourceHeight);
-                                    }
-                                } else {
-                                    logInfo("Runner: [%s] Drawing tile #%d bg=%s(%d) tpag=UNRESOLVED tile(srcX=%d srcY=%d w=%u h=%u) at pos=(%d,%d) depth=%d\n", roomName, d->tileIndex, bgName, tile->backgroundDefinition, tile->sourceX, tile->sourceY, tile->width, tile->height, tile->x, tile->y, tile->tileDepth);
-                                }
-                            }
-                        }
-#endif
-
-                        RoomTile runtimeTile = *tile;
-                        if (tileEl != nullptr) runtimeTile.alpha = tileEl->alpha;
-                        Renderer_drawTile(runner->renderer, &runtimeTile, offsetX, offsetY);
-                    }
-                }
-
+                // Asset-layer tiles are drawn from the runtime elements above.
             } else if (parsedLayer != nullptr && parsedLayer->type == RoomLayerType_Tiles) {
                 if (runner->renderer != nullptr)
                     Runner_drawTileLayer(runner, parsedLayer->tilesData, layerOffsetX, layerOffsetY);
@@ -2305,6 +2322,10 @@ void Runner_reset(Runner* runner) {
     if (runner->instancesByExactObject == nullptr) {
         runner->instancesByExactObject = (Instance ***)safeCalloc(runner->dataWin->objt.count, sizeof(Instance**));
     }
+    if (runner->collisionTargetsByObject == nullptr) {
+        runner->collisionTargetsByObject = (Instance ***)safeCalloc(runner->dataWin->objt.count, sizeof(Instance**));
+        runner->collisionTargetsValid = (bool*) safeCalloc(runner->dataWin->objt.count, sizeof(bool));
+    }
 
     // Reset builtin function state
     runner->mpPotMaxrot = 30.0;
@@ -2575,6 +2596,19 @@ Runner* Runner_create(DataWin* dataWin, VMContext* vm, Renderer* renderer, FileS
     EventSlotMap_build(&runner->eventSlotMap, dataWin);
     ResolvedEventTable_build(&runner->eventTable, dataWin, &runner->eventSlotMap);
     flattenCollisionEvents(runner);
+
+    // Which draw phases each object (with its parents) handles, for --opt PERF_OPT_DRAW_MASK.
+    runner->objectDrawMask = (uint8_t*) safeCalloc(dataWin->objt.count > 0 ? dataWin->objt.count : 1, 1);
+    {
+        static const int32_t drawPhases[8] = { DRAW_NORMAL, DRAW_GUI, DRAW_BEGIN, DRAW_END, DRAW_GUI_BEGIN, DRAW_GUI_END, DRAW_PRE, DRAW_POST };
+        repeat(dataWin->objt.count, objectIndex) {
+            repeat(8, phase) {
+                int32_t slot = EventSlotMap_lookup(&runner->eventSlotMap, EVENT_DRAW, drawPhases[phase]);
+                if (ResolvedEventTable_lookup(&runner->eventTable, (int32_t) objectIndex, slot, nullptr) >= 0)
+                    runner->objectDrawMask[objectIndex] |= drawPhaseBit(drawPhases[phase]);
+            }
+        }
+    }
 
     // Create assets map
     shdefault(runner->assetsByName, -1);
@@ -3528,6 +3562,43 @@ static int sortInstancesByObjectIndexThenInstanceIdAscending(const void* element
     return 0;
 }
 
+/**
+ * @brief Pushes the instances of a target object (with descendants) onto instanceSnapshots, in YoYo order.
+ *
+ * The YoYo runner orders collision targets by object index, then instance id. With --opt PERF_OPT_COLLISION the
+ * sorted list is cached per object and only rebuilt when that object's instance list changes; otherwise it is
+ * copied and sorted every time, as before.
+ *
+ * @param runner         Runner.
+ * @param targetObjIndex Target object index.
+ * @return Base index of the pushed snapshot (pop it by resetting instanceSnapshots to this length).
+ */
+static int32_t pushCollisionTargets(Runner* runner, int32_t targetObjIndex) {
+    if (!PerfOpt_on(PERF_OPT_COLLISION) || runner->collisionTargetsValid == nullptr ||
+        0 > targetObjIndex || (uint32_t) targetObjIndex >= runner->dataWin->objt.count) {
+        int32_t snapBase = Runner_pushInstancesOfObject(runner, targetObjIndex);
+        int32_t snapEnd = (int32_t) arrlen(runner->instanceSnapshots);
+        qsort(runner->instanceSnapshots + snapBase, snapEnd - snapBase, sizeof(Instance*), sortInstancesByObjectIndexThenInstanceIdAscending);
+        return snapBase;
+    }
+    int32_t base = (int32_t) arrlen(runner->instanceSnapshots);
+    Instance*** cached = &runner->collisionTargetsByObject[targetObjIndex];
+    if (!runner->collisionTargetsValid[targetObjIndex]) {
+        Instance** source = runner->instancesByObject[targetObjIndex];
+        int32_t count = (int32_t) arrlen(source);
+        arrsetlen(*cached, count);
+        if (count > 0) memcpy(*cached, source, (size_t) count * sizeof(Instance*));
+        if (count > 1) qsort(*cached, count, sizeof(Instance*), sortInstancesByObjectIndexThenInstanceIdAscending);
+        runner->collisionTargetsValid[targetObjIndex] = true;
+    }
+    int32_t count = (int32_t) arrlen(*cached);
+    if (count > 0) {
+        arrsetlen(runner->instanceSnapshots, base + count);
+        memcpy(&runner->instanceSnapshots[base], *cached, (size_t) count * sizeof(Instance*));
+    }
+    return base;
+}
+
 static void dispatchCollisionEvents(Runner* runner) {
     DataWin* dataWin = runner->dataWin;
     // Iterate only the objects that have any collision event in their parent chain.
@@ -3553,6 +3624,8 @@ static void dispatchCollisionEvents(Runner* runner) {
             InstanceBBox bboxSelf;
             Sprite* sprSelf;
             bool selfDirty = true;
+            bool useGrid = false; // --opt PERF_OPT_COLLISION broad phase, decided with the self bbox
+            SpatialGridRange selfRange = {0};
 
             FlattenedCollisionEventList* eventList = &runner->flattenedCollisionEvents[self->objectIndex];
             repeat(eventList->eventCount, evtIdx) {
@@ -3563,11 +3636,9 @@ static void dispatchCollisionEvents(Runner* runner) {
                     continue;
 
                 // Iterate only the descendant-inclusive list for the target object via a snapshot, so nested user code (collision handlers calling instance_exists, with (...), etc.) can push/pop their own snapshots above ours without corrupting this iteration.
-                int32_t snapBase = Runner_pushInstancesOfObject(runner, targetObjIndex);
-                int32_t snapEnd = (int32_t) arrlen(runner->instanceSnapshots);
-
                 // The YoYo Runner sorts it by the object index THEN by the instanceId
-                qsort(runner->instanceSnapshots + snapBase, snapEnd - snapBase, sizeof(Instance*), sortInstancesByObjectIndexThenInstanceIdAscending);
+                int32_t snapBase = pushCollisionTargets(runner, targetObjIndex);
+                int32_t snapEnd = (int32_t) arrlen(runner->instanceSnapshots);
 
                 for (int32_t snapIdx = snapBase; snapEnd > snapIdx; snapIdx++) {
                     Instance* other = runner->instanceSnapshots[snapIdx];
@@ -3584,7 +3655,16 @@ static void dispatchCollisionEvents(Runner* runner) {
                         bboxSelf = Collision_computeBBox(runner, self);
                         sprSelf = Collision_getSprite(dataWin, self);
                         selfDirty = false;
+                        useGrid = PerfOpt_on(PERF_OPT_COLLISION) && bboxSelf.valid && runner->spatialGrid != nullptr;
+                        if (useGrid) {
+                            SpatialGrid_syncGrid(runner, runner->spatialGrid);
+                            selfRange = SpatialGrid_computeCellRange(runner->spatialGrid, bboxSelf.left, bboxSelf.top, bboxSelf.right, bboxSelf.bottom);
+                        }
                     }
+                    // Broad phase: skip targets whose up-to-date grid cells are all outside self's cells. Targets that
+                    // are destroyed, inactive, waiting for a grid update or not in the grid always take the exact test.
+                    if (useGrid && other->active && !other->destroyed && !other->spatialGridDirty &&
+                        arrlen(other->collisionCells) > 0 && !SpatialGrid_instanceOverlapsRange(other, selfRange)) continue;
                     InstanceBBox bboxOther = Collision_computeBBox(runner, other);
 
 #ifdef ENABLE_VM_TRACING
@@ -5090,9 +5170,14 @@ void Runner_free(Runner* runner) {
         uint32_t objectCount = runner->dataWin->objt.count;
         repeat(objectCount, i) {
             arrfree(runner->instancesByObject[i]);
+            if (runner->collisionTargetsByObject != nullptr) arrfree(runner->collisionTargetsByObject[i]);
         }
         free(runner->instancesByObject);
         runner->instancesByObject = nullptr;
+        free(runner->collisionTargetsByObject);
+        runner->collisionTargetsByObject = nullptr;
+        free(runner->collisionTargetsValid);
+        runner->collisionTargetsValid = nullptr;
     }
 
     {
@@ -5127,6 +5212,8 @@ void Runner_free(Runner* runner) {
     arrfree(runner->eventDispatchInstances);
     runner->eventDispatchInstances = nullptr;
     ResolvedEventTable_free(&runner->eventTable);
+    free(runner->objectDrawMask);
+    runner->objectDrawMask = nullptr;
     EventSlotMap_destroy(&runner->eventSlotMap);
     shfree(runner->assetsByName);
 

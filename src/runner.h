@@ -691,10 +691,14 @@ struct Runner {
     Instance*** instancesByObject;
     // Same as instancesByObject but each instance only appears in the bucket of its EXACT objectIndex (no ancestors). Used by event dispatch so we don't double-fire when both a child and its parent declare the same event.
     Instance*** instancesByExactObject;
+    // --opt 4: per object, its instancesByObject list sorted in YoYo collision order, and whether it is up to date.
+    Instance*** collisionTargetsByObject;
+    bool* collisionTargetsValid;
     // Precomputed (eventType, eventSubtype) -> dense slot remap. Built once at Runner_create, never mutated.
     EventSlotMap eventSlotMap;
     // Precomputed per-object and per-slot CSR tables of resolved event handlers. Replaces the per-dispatch parent-chain walk in findEventCodeIdAndOwner.
     ResolvedEventTable eventTable;
+    uint8_t* objectDrawMask; // per object: draw phases it handles (bit order of drawPhaseBit in runner.c), --opt 1
     // Precomputed assets map.
     AssetsByNameEntry* assetsByName;
     // For each event type, the deduplicated list of object indices that respond to ANY subtype of that event (including via inheritance). Derived from the event table; used by collision dispatch to skip non-collision objects in the outer loop.

@@ -113,6 +113,8 @@
 
 // Max amount of args a function call can have until the args are heap-alloced.
 #define VM_MAX_STACK_ARGS 16
+// Max amount of locals a frame keeps on the C stack with --opt 8 (PERF_OPT_STACK_LOCALS); more go to the heap.
+#define VM_MAX_STACK_LOCALS 16
 
 // ===[ Variable Types for V17 Array Access ]===
 #define VARTYPE_ARRAYPUSHAF 0x10  // Push array reference (read context)
@@ -138,6 +140,8 @@ typedef struct CallFrame {
     IntIntHashMap* savedCodeLocalsSlotMap;
     RValue* savedScriptArgs;
     int32_t savedScriptArgCount;
+    bool savedLocalsOnStack;     // --opt 8: caller's localVars lives on the C stack (must not be freed)
+    bool savedScriptArgsOnStack; // --opt 8: caller's scriptArgs lives on the C stack (must not be freed)
     int32_t savedCurrentCodeIndex;
     struct CallFrame* parent;
 } CallFrame;
@@ -203,6 +207,7 @@ struct VMContext {
     uint32_t codeEnd;
     RValue* localVars;
     uint32_t localVarCount;
+    bool localVarsOnStack; // localVars points to a C-stack scratch array (--opt 8): grow by copying, never free
     struct Instance* globalScopeInstance; // used when GLOB scripts are being executed, and used for the "global" reference
     struct Instance* currentInstance;
     struct Instance* otherInstance; // "other" instance for collision events
@@ -220,6 +225,7 @@ struct VMContext {
     EnvFrame* envStack; // Environment stack for with-statements (PushEnv/PopEnv)
     RValue* scriptArgs;       // Arguments passed to current script (nullptr for non-script code)
     int32_t scriptArgCount;   // Number of arguments passed
+    bool scriptArgsOnStack;   // scriptArgs points to a C-stack scratch array (--opt 8): grow by copying, never free
     int32_t selfId;
     int32_t otherId;
     // Current event context (set by Runner_executeEvent, -1 when not in an event)
