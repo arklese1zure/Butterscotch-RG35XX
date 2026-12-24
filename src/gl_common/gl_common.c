@@ -281,9 +281,45 @@ void GLCommon_setGuiProjection(Renderer *renderer, bool renderingToUserSurface, 
 
 // ===[ Letterbox blit ]===
 
+static GLAspectMode aspectMode = GL_ASPECT_KEEP;
+
+void GLCommon_setAspectMode(GLAspectMode mode) {
+    aspectMode = mode;
+}
+
+static bool screenFilterLinear = false;
+
+void GLCommon_setScreenFilter(bool linear) {
+    screenFilterLinear = linear;
+}
+
+bool GLCommon_getScreenFilter(void) {
+    return screenFilterLinear;
+}
+
+/**
+ * @brief Destination rect of the game's frame in the window, by the --aspect mode (minarch's formulas).
+ * @param gameW,gameH Size of the game's frame (the application surface or the GUI).
+ * @param windowW,windowH Size of the target (the host framebuffer).
+ * @param outStartX,outStartY,outEndX,outEndY The rect, bottom-left origin; may overflow the window (crop).
+ */
 void GLCommon_computeLetterbox(int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH, int32_t* outStartX, int32_t* outStartY, int32_t* outEndX, int32_t* outEndY) {
     int32_t effW, effH;
-    if ((gameW * windowH) / gameH < windowW) {
+    if (aspectMode == GL_ASPECT_FULLSCREEN) {
+        effW = windowW;
+        effH = windowH;
+    } else if (aspectMode == GL_ASPECT_INTEGER || aspectMode == GL_ASPECT_CROP) {
+        int32_t scale = windowW / gameW < windowH / gameH ? windowW / gameW : windowH / gameH;
+        if (scale < 1) {
+            scale = 1; // bigger than the window: shown at 1x, cropped evenly (minarch's "forced crop")
+        } else if (aspectMode == GL_ASPECT_CROP) {
+            int32_t scaleX = (windowW + gameW - 1) / gameW;
+            int32_t scaleY = (windowH + gameH - 1) / gameH;
+            scale = scaleX < scaleY ? scaleX : scaleY;
+        }
+        effW = gameW * scale;
+        effH = gameH * scale;
+    } else if ((gameW * windowH) / gameH < windowW) {
         effW = (gameW * windowH) / gameH;
         effH = windowH;
     } else {
@@ -313,7 +349,7 @@ void GLCommon_endLetterboxBlit(int32_t fboWidth, int32_t fboHeight, int32_t game
     sy = windowH - sy;
 #endif
 
-    glBlitFramebuffer(0, 0, fboWidth, fboHeight, sx, ey, ex, sy, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBlitFramebuffer(0, 0, fboWidth, fboHeight, sx, ey, ex, sy, GL_COLOR_BUFFER_BIT, screenFilterLinear ? GL_LINEAR : GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, hostFbo);
 }
 

@@ -5,6 +5,7 @@
 #include "loop.h"
 
 #include "platformdefs.h"
+#include "perf_opts.h"
 #include "stdio_compat.h"
 #include <stdlib.h>
 #include "string_compat.h"
@@ -989,8 +990,18 @@ int loop(CommandLineArgs args, const char *argv0) {
 #endif
         }
 
+        // Opt-in optimisations must be known before the runner builds its tables.
+        g_perfOpts = args.perfOpts;
+        if (g_perfOpts != 0) logInfo("Optimisations: --opt %u (0x%X)\n", g_perfOpts, g_perfOpts);
+
         // Initialize the runner
         Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem, args.seed);
+        renderer->shadersDisabled = args.noShaders;
+#if defined(ENABLE_LEGACY_GL) || defined(ENABLE_MODERN_GL)
+        GLCommon_setAspectMode((GLAspectMode) args.aspectMode);
+        GLCommon_setScreenFilter(args.screenFilterLinear);
+#endif
+        if (args.noShaders) logInfo("Shaders: reported as unsupported (--no-shaders)\n");
 
         if (!args.lazyTextures) {
             repeat(runner->dataWin->txtr.count, i) {

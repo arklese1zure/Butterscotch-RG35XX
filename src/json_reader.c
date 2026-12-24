@@ -179,6 +179,13 @@ static JsonValue* parseArray(JsonParser* parser) {
         skipWhitespace(parser);
         if (peek(parser) == ',') {
             advance(parser);
+            // A trailing comma before the closing bracket, which GameMaker's json_parse accepts (UFO 50's texts
+            // have them; from the UFO 50 RG35XX port's runtime)
+            skipWhitespace(parser);
+            if (peek(parser) == ']') {
+                advance(parser);
+                return value;
+            }
         } else if (peek(parser) == ']') {
             advance(parser);
             return value;
@@ -256,6 +263,13 @@ static JsonValue* parseObject(JsonParser* parser) {
         skipWhitespace(parser);
         if (peek(parser) == ',') {
             advance(parser);
+            // A trailing comma before the closing bracket, which GameMaker's json_parse accepts (UFO 50's texts
+            // have them; from the UFO 50 RG35XX port's runtime)
+            skipWhitespace(parser);
+            if (peek(parser) == '}') {
+                advance(parser);
+                return value;
+            }
         } else if (peek(parser) == '}') {
             advance(parser);
             return value;

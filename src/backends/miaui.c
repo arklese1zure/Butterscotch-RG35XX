@@ -19,6 +19,10 @@
 #include "platformdefs.h"
 #include "gettime.h"
 #include "runner_mouse.h"
+#if defined(ENABLE_MODERN_GL) || defined(ENABLE_LEGACY_GL)
+// From gl_common.h, which can't be included here: its glad loader clashes with the GLES2 headers above.
+bool GLCommon_getScreenFilter(void);
+#endif
 
 static Runner *g_runner;
 static int32_t fbWidth, fbHeight;
@@ -51,8 +55,10 @@ static int rgGameH = 240;
 #define RG35XX_SCREEN_H 480
 // MiaUI's gamepad driver (its gamecontrollerdb.txt): the D-pad and L2/R2 are plain buttons.
 // MiaUI's keymon handles the volume keys system-wide.
+#define RG35XX_BTN_SELECT 8
 #define RG35XX_BTN_START 9
 #define RG35XX_BTN_MENU 10
+#define RG35XX_PAD_BUTTONS 17   // 0 A, 1 B, 2 X, 3 Y, 4 L1, 5 R1, 6 L2, 7 R2, 8 Select, 9 Start, 10 Menu, 13-16 D-pad
 
 typedef struct {
     int button;
@@ -76,8 +82,12 @@ static RgInputBinding rgBindings[] = {
     { 7, VK_SPACE, "R2", false },    // R2: aim lock
     { 8, 'S', "Select", false },     // Select: switch weapon
     { RG35XX_BTN_START, VK_ENTER, "Start", false },
-    { RG35XX_BTN_MENU, VK_ESCAPE, "Menu", false },
 };
+
+// Controls profile, chosen by the pak's launch.sh the first time the pad is read: MIAUI_PAD_PROFILE=am2r plays with
+// the keyboard table above (A jump, B fire, like the GBA Metroids); otherwise the pad is a GameMaker gamepad.
+typedef enum { RG_PROFILE_UNKNOWN, RG_PROFILE_GAMEPAD, RG_PROFILE_AM2R_KEYS } RgProfile;
+static RgProfile rgProfile = RG_PROFILE_UNKNOWN;
 
 const char* platformGetButtonLabel(int32_t gmlKey) {
     for (size_t i = 0; i < sizeof(rgBindings) / sizeof(rgBindings[0]); i++) {
@@ -279,6 +289,21 @@ static bool platformGetWindowFocus(void) {
 
 // ===[ Presenting ]===
 static GLuint fbTexture;
+
+/**
+ * @brief Gives the frame texture the --filter choice (nearest or linear) before it's scaled to the screen.
+ * Expects fbTexture bound to the active unit; only touches GL when the choice changes.
+ */
+static void applyScreenFilter(void) {
+#if defined(ENABLE_MODERN_GL) || defined(ENABLE_LEGACY_GL)
+    static GLint applied = GL_NEAREST; // setupPresent creates the texture with nearest
+    GLint wanted = GLCommon_getScreenFilter() ? GL_LINEAR : GL_NEAREST;
+    if (wanted == applied) return;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, wanted);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, wanted);
+    applied = wanted;
+#endif
+}
 static GLuint fbProgram;
 static GLint fbFlipLocation;
 static GLuint hostFbo; // the GPU renderer's target, at the game's size
@@ -404,6 +429,7 @@ static void presentHostFramebuffer(void) {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glUseProgram(fbProgram);
     glBindTexture(GL_TEXTURE_2D, fbTexture);
+    applyScreenFilter();
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
     glEnableVertexAttribArray(0);
@@ -423,6 +449,36 @@ static void presentHostFramebuffer(void) {
     if (scissor) glEnable(GL_SCISSOR_TEST);
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint) framebuffer);
+}
+
+/**
+ * The RG35XX pad as a GameMaker gamepad, by the labels on its buttons: A is gp_face1 (accept), B gp_face2 (back),
+ * X gp_face3, Y gp_face4, shoulders, Select/Start and the D-pad. Used when gamecontrollerdb.txt has no line for it
+ * (most paks don't ship one); the same layout the SDL 1.2 ports of UFO 50 and Undertale were tested with.
+ */
+static void rgBuiltinMapping(void) {
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        SDL_Joystick* joy = openJoysticks[i];
+        if (joy == NULL || joystickMappings[i].valid || SDL_JoystickNumButtons(joy) < RG35XX_PAD_BUTTONS) continue;
+        GamepadMapping* m = &joystickMappings[i];
+        memset(m, 0, sizeof(*m));
+        for (int k = 0; k < GP_BUTTON_COUNT; k++) {
+            m->button_map[k] = -1;
+            m->hat_map[k] = -1;
+            m->hat_mask[k] = -1;
+            m->axis_button_map[k] = -1;
+            m->axis_button_sign[k] = 1.0f;
+        }
+        for (int k = 0; k < GP_AXIS_COUNT; k++) m->axis_map[k] = -1;
+        for (int k = 0; k < 10; k++) m->button_map[k] = k;   // A B X Y L1 R1 L2 R2 Select Start
+        m->button_map[12] = 13;   // D-pad up, down, left, right
+        m->button_map[13] = 14;
+        m->button_map[14] = 15;
+        m->button_map[15] = 16;
+        m->max_button = 16;
+        m->valid = true;
+        logInfo("Gamepad: built-in RG35XX mapping (slot %d)\n", i);
+    }
 }
 
 bool platformInit(int32_t reqW, int32_t reqH, const char *title, bool headless) {
@@ -447,6 +503,7 @@ bool platformInit(int32_t reqW, int32_t reqH, const char *title, bool headless) 
         openJoysticks[i] = i < numJoysticks ? SDL_JoystickOpen(i) : NULL;
     }
     loadGamepadMappings();
+    rgBuiltinMapping();
 
     if (headless) return true;
 
@@ -581,6 +638,7 @@ void platformSwapBuffers(void) {
         dst[i] = (uint16_t) (((c >> 8) & 0xf800) | ((c >> 5) & 0x07e0) | ((c >> 3) & 0x001f));
     }
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, rgGameW, rgGameH, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, fbPixels565);
+    applyScreenFilter();
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     SDL_GL_SwapWindow(window);
 }
@@ -589,13 +647,27 @@ void *platformGetProcAddress(const char *name) {
     return SDL_GL_GetProcAddress(name);
 }
 
-// Feeds the buttons in as AM2R's default keys. Returns true on Menu + Start, which quits.
+/**
+ * The RG35XX pad's own handling, every frame. Menu alone quits, as in MiaUI's other ports (Select + Start too).
+ * For AM2R the buttons are fed in as its default keys and its gamepad mapping is turned off, so no button does two
+ * things; other games read the pad as a gamepad (rgBuiltinMapping).
+ * @return true to quit.
+ */
 static bool rg35xxPollInput(void) {
     SDL_Joystick* joy = openJoysticks[0];
     if (joy == NULL) return false;
 
-    if (SDL_JoystickGetButton(joy, RG35XX_BTN_MENU) && SDL_JoystickGetButton(joy, RG35XX_BTN_START))
+    if (SDL_JoystickGetButton(joy, RG35XX_BTN_MENU) ||
+        (SDL_JoystickGetButton(joy, RG35XX_BTN_SELECT) && SDL_JoystickGetButton(joy, RG35XX_BTN_START)))
         return true;
+
+    if (rgProfile == RG_PROFILE_UNKNOWN) {
+        const char* profile = getenv("MIAUI_PAD_PROFILE");
+        rgProfile = (profile != NULL && strcmp(profile, "am2r") == 0) ? RG_PROFILE_AM2R_KEYS : RG_PROFILE_GAMEPAD;
+        if (rgProfile == RG_PROFILE_AM2R_KEYS) joystickMappings[0].valid = false;
+        logInfo("Controls: %s\n", rgProfile == RG_PROFILE_AM2R_KEYS ? "AM2R keyboard layout" : "gamepad");
+    }
+    if (rgProfile != RG_PROFILE_AM2R_KEYS) return false;
 
     for (size_t i = 0; i < sizeof(rgBindings) / sizeof(rgBindings[0]); i++) {
         RgInputBinding* b = &rgBindings[i];

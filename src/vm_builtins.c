@@ -1,4 +1,5 @@
 #include "vm_builtins.h"
+#include "perf_opts.h"
 #include "physics/physics.h"
 #include "video.h"
 #include "binary_utils.h"
@@ -3583,9 +3584,12 @@ static RValue builtin_game_get_speed(VMContext* ctx, MAYBE_UNUSED RValue* args, 
 static RValue builtin_game_set_speed(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     if (2 > argCount) return RValue_makeUndefined();
 
-    int32_t type = RValue_toInt32(args[0]);
-    GMLReal speedValue = RValue_toReal(args[1]);
+    // game_set_speed(value, type): type 0 = gamespeed_fps, 1 = gamespeed_microseconds (the arguments were read the
+    // other way round: UFO 50's game_set_speed(60, gamespeed_fps) gave a speed of 0)
+    GMLReal speedValue = RValue_toReal(args[0]);
+    int32_t type = RValue_toInt32(args[1]);
     GMLReal fps = (type == 0) ? speedValue : (speedValue > 0.0 ? (GMLReal) (1000000.0 / speedValue) : 0.0);
+    if (!isfinite(fps) || fps <= 0.0 || fps > 1000.0) return RValue_makeUndefined();   // keep the current speed
 
     ctx->runner->gameSpeedOverride = fps;
 
@@ -5218,17 +5222,22 @@ static RValue builtin_ds_list_add(VMContext* ctx, RValue* args, int32_t argCount
     return RValue_makeUndefined();
 }
 
+/**
+ * @brief GML ds_list_set(id, pos, value): stores value at pos, growing the list with real 0.
+ *
+ * @param ctx      VM context.
+ * @param args     [list id, position, value].
+ * @param argCount Must be 3.
+ * @return Always undefined.
+ */
 static RValue builtin_ds_list_set(VMContext* ctx, RValue* args, int32_t argCount) {
-    REQUIRE_ARGC_AT_LEAST("ds_list_set", 1, RValue_makeUndefined());
-    REQUIRE_ARGC_AT_MOST("ds_list_set", 2, RValue_makeUndefined());
-    Runner* runner = ctx->runner;
-    int32_t id = RValue_toInt32(args[0]);
-    int32_t pos = RValue_toInt32(args[1]);
-    DsList* list = dsListGet(runner, id);
-    if (list == nullptr) return RValue_makeUndefined();
-    if (pos >= 0 && pos < arrlen(list->items)) {
-        list->items[pos] = RValue_makeIndependent(args[2]);
-    }
+    REQUIRE_ARGC_AT_LEAST("ds_list_set", 3, RValue_makeUndefined());
+    int32_t pos = (int32_t) floor(RValue_toReal(args[1]));
+    DsList* list = dsListGet(ctx->runner, RValue_toInt32(args[0]));
+    if (list == nullptr || pos < 0) return RValue_makeUndefined();
+    while (arrlen(list->items) <= pos) arrput(list->items, RValue_makeReal(0));
+    RValue_free(&list->items[pos]);
+    list->items[pos] = RValue_makeIndependent(args[2]);
     return RValue_makeUndefined();
 }
 
@@ -5735,6 +5744,8 @@ static RValue builtin_ds_grid_create(VMContext* ctx, MAYBE_UNUSED RValue* args, 
             runner->dsGridPool[i].width = width;
             runner->dsGridPool[i].height = height;
             runner->dsGridPool[i].items = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
+            // GameMaker fills new grid cells with real 0, not undefined.
+            repeat(count, cell) runner->dsGridPool[i].items[cell] = RValue_makeReal(0);
             return RValue_makeReal(i);
         }
     }
@@ -5743,6 +5754,7 @@ static RValue builtin_ds_grid_create(VMContext* ctx, MAYBE_UNUSED RValue* args, 
     newGrid.width = width;
     newGrid.height = height;
     newGrid.items = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
+    repeat(count, cell) newGrid.items[cell] = RValue_makeReal(0);
     int32_t id = poolSize;
     arrput(runner->dsGridPool, newGrid);
     return RValue_makeReal(id);
@@ -5857,6 +5869,8 @@ static RValue builtin_ds_grid_resize(VMContext* ctx, MAYBE_UNUSED RValue* args, 
 
     size_t count = (size_t) width * (size_t) height;
     RValue* newGrid = count > 0 ? (RValue *)safeCalloc(count, sizeof(RValue)) : nullptr;
+    // New cells start as real 0 (GameMaker behaviour); copied cells overwrite these below.
+    repeat(count, cell) newGrid[cell] = RValue_makeReal(0);
 
     int32_t copyWidth = width > grid->width ? grid->width : width;
     int32_t copyHeight = height > grid->height ? grid->height : height;
@@ -7788,7 +7802,8 @@ static RValue builtin_audio_get_name(VMContext* ctx, RValue* args, MAYBE_UNUSED 
 
     repeat(arrlen(audio->audioGroups), i) {
         DataWin* dw = audio->audioGroups[i];
-        if (dw->sond.count <= (uint32_t) soundIndex) {
+        // Slots of audio groups that were never loaded are nullptr.
+        if (dw == nullptr || dw->sond.count <= (uint32_t) soundIndex) {
             continue;
         } else {
             return RValue_makeString(dw->sond.sounds[soundIndex].name);
@@ -13685,6 +13700,18 @@ static RValue builtin_collision_rectangle(VMContext* ctx, RValue* args, int32_t 
 
     Instance* self = ctx->currentInstance;
 
+    // --opt PERF_OPT_COLLISION: keep the snapshot order, but reject candidates whose grid cells are all outside the
+    // rectangle before computing their exact boxes. Not used when the coordinates don't fit the grid's int16 cells.
+    SpatialGrid* grid = runner->spatialGrid;
+    const GMLReal cellLimit = (GMLReal) 32768 * SPATIAL_GRID_CELL_SIZE;
+    bool useGrid = PerfOpt_on(PERF_OPT_COLLISION) && grid != nullptr &&
+        x1 >= -cellLimit && y1 >= -cellLimit && x2 < cellLimit && y2 < cellLimit;
+    SpatialGridRange range = {0};
+    if (useGrid) {
+        SpatialGrid_syncGrid(runner, grid);
+        range = SpatialGrid_computeCellRange(grid, x1, y1, x2, y2);
+    }
+
     int32_t resultId = INSTANCE_NOONE;
     int32_t snapBase = Runner_pushInstancesForTarget(runner, targetObjIndex);
     int32_t snapEnd  = (int32_t) arrlen(runner->instanceSnapshots);
@@ -13692,6 +13719,8 @@ static RValue builtin_collision_rectangle(VMContext* ctx, RValue* args, int32_t 
         Instance* inst = runner->instanceSnapshots[snapIdx];
         if (!inst->active) continue;
         if (notme && inst == self) continue;
+        if (useGrid && !inst->destroyed && !inst->spatialGridDirty && arrlen(inst->collisionCells) > 0 &&
+            !SpatialGrid_instanceOverlapsRange(inst, range)) continue;
 
         if (!Collision_rectOverlapsInstance(ctx->runner, inst, x1, y1, x2, y2)) continue;
 
@@ -16299,6 +16328,8 @@ static RValue builtin_layer_element_move(VMContext* ctx, RValue* args, MAYBE_UNU
     RuntimeLayer* rl = Runner_findRuntimeLayerById(runner, layerId);
     RuntimeLayer* oldRl = nullptr;
     RuntimeLayerElement* el = Runner_findLayerElementById(runner, elementId, &oldRl);
+    // Unknown layer/element, or already on that layer: nothing to move (avoids a null dereference).
+    if (rl == nullptr || oldRl == nullptr || el == nullptr || rl == oldRl) return RValue_makeUndefined();
 
     arrput(rl->elements, *el);
 
@@ -19264,6 +19295,9 @@ static RValue fontAddSpriteImpl(VMContext* ctx, int32_t spriteIndex, uint16_t* c
     dw->font.fonts = (Font *)safeRealloc(dw->font.fonts, dw->font.count * sizeof(Font));
 
     Font* font = &dw->font.fonts[newFontIndex];
+    // safeRealloc leaves the new slot uninitialised: clear it and mark the font as present.
+    ZERO_STRUCT(*font);
+    font->present = true;
     font->name = "sprite_font";
     font->displayName = "sprite_font";
     font->emSize = (float)((maxHeight > 0) ? maxHeight : sprite->height);
@@ -19627,7 +19661,8 @@ static RValue builtin_shader_get_name(VMContext* ctx, RValue* args, MAYBE_UNUSED
 }
 
 static RValue builtin_shaders_are_supported(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
-    return RValue_makeBool(ctx->runner->renderer->vtable->shadersSupported());
+    Renderer* renderer = ctx->runner->renderer;
+    return RValue_makeBool(!renderer->shadersDisabled && renderer->vtable->shadersSupported());
 }
 
 static RValue builtin_shader_get_uniform(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
@@ -23152,6 +23187,8 @@ static RValue builtin_physics_raycast(VMContext* ctx, RValue* args, int32_t coun
 
 // ===[ REGISTRATION ]===
 
+#include "vm_builtins_compat.inc"
+
 void VMBuiltins_registerAll(VMContext* ctx) {
     requireMessage(!ctx->registeredBuiltinFunctions, "Attempting to register all VMBuiltins, but it was already registered!");
     ctx->registeredBuiltinFunctions = true;
@@ -24522,4 +24559,5 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "video_get_status", builtin_video_get_status);
     VM_registerBuiltin(ctx, "video_get_duration", builtin_video_get_duration);
     VM_registerBuiltin(ctx, "video_get_position", builtin_video_get_position);
+    VMBuiltins_registerCompat(ctx);
 }

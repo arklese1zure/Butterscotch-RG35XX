@@ -39,7 +39,31 @@ void GLCommon_setGuiProjection(Renderer *renderer, bool renderingToUserSurface, 
 
 // ===[ Letterbox blit ]===
 
-// Computes the letterboxed destination rect for a gameW x gameH frame inside a windowW x windowH window.
+/**
+ * @brief How the game's frame is fitted to the window (--aspect), the same four modes as MiaUI's minarch.
+ *
+ * GL_ASPECT_KEEP fits the frame keeping its proportions (the default); GL_ASPECT_INTEGER uses the largest whole
+ * scale that fits (pixel perfect, borders; scale 1 cropped when the frame is bigger than the window);
+ * GL_ASPECT_CROP uses the smallest whole scale that fills the window in one direction, cropping the overflow
+ * evenly; GL_ASPECT_FULLSCREEN stretches the frame over the whole window.
+ */
+typedef enum { GL_ASPECT_KEEP, GL_ASPECT_INTEGER, GL_ASPECT_CROP, GL_ASPECT_FULLSCREEN } GLAspectMode;
+
+/** @brief Selects the --aspect mode used by GLCommon_computeLetterbox from now on. */
+void GLCommon_setAspectMode(GLAspectMode mode);
+
+/**
+ * @brief Selects the filter of the final scale to the screen (--filter), like minarch's Screen Sharpness:
+ * false = nearest (crisp, the default), true = linear (soft). The game's own textures keep their filter.
+ */
+void GLCommon_setScreenFilter(bool linear);
+
+/** @brief The --filter choice: true when the final scale to the screen is linear. */
+bool GLCommon_getScreenFilter(void);
+
+// Computes the destination rect for a gameW x gameH frame inside a windowW x windowH window, following the
+// --aspect mode. In crop mode (and integer mode with a frame bigger than the window) the rect overflows the
+// window: the start can be negative and the end past the window, and the viewport clips the overflow.
 // All four outputs are pixel coordinates with (0,0) at the bottom-left of the window (OpenGL convention).
 void GLCommon_computeLetterbox(int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH, int32_t* outStartX, int32_t* outStartY, int32_t* outEndX, int32_t* outEndY);
 

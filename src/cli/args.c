@@ -1,5 +1,6 @@
 #include <loop.h>
 #include <getopt.h>
+#include "perf_opts.h"
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -87,6 +88,12 @@ static void printUsage(const char *argv0) {
         "    --surface-format <format>              - Specify the surface (FBO) format to use: 16bpp or 32bpp (default: follow --texture-format)\n"
 #endif
         "    --lazy-audio                           - Load audio into RAM on first use, reducing memory usage\n"
+        "    --aspect <mode>                        - Fit the frame to the screen: keep (default), integer, crop or fullscreen (GPU renderers)\n"
+        "    --filter <mode>                        - Filter of the final scale to the screen: nearest (default, crisp) or linear (soft)\n"
+        "    --no-shaders                           - Report shaders as unsupported (shaders_are_supported() = false), like hardware without them\n"
+        "    --opt <mask>                           - Opt-in optimisations, one per bit (sum them; 15 = all, 0 = none, default):\n"
+        "                                               1 draw-event mask, 2 tile culling, 4 collision broad phase,\n"
+        "                                               8 locals/arguments on the C stack (docs/PERFORMANCE_OPTIONS.md)\n"
         "    --load-type <type>                     - Specify how data.win is loaded, per-chunk or all at once\n"
         "    --disable-log-colours                  - Disable colours for warning, error, and debug logs\n"
         "    --disable-log-colors                   - Same as --disable-log-colours, but different spelling\n"
@@ -162,6 +169,10 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
 #endif
         {"lazy-audio", no_argument, nullptr, 'K'},
         {"load-type", required_argument, nullptr, 999},
+        {"no-shaders", no_argument, nullptr, 1005},
+        {"aspect", required_argument, nullptr, 1006},
+        {"filter", required_argument, nullptr, 1007},
+        {"opt", required_argument, nullptr, 1008},
         {"disable-log-colours", no_argument, nullptr, 1003},
         {"disable-log-colors", no_argument, nullptr, 1003},
 #ifdef ENABLE_VM_OPCODE_PROFILER
@@ -183,6 +194,10 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     args->profilerFramesBetween = 0;
     args->loadType = DATAWINLOADTYPE_LOAD_IN_MEMORY_AHEAD_OF_TIME;
     args->disableLogColours = !isatty(1); // 1 == stdout
+    args->noShaders = false;
+    args->aspectMode = 0;
+    args->screenFilterLinear = false;
+    args->perfOpts = 0;
     // TODO: detect available driver features
     // at runtime to improve defaults.
 #if defined(ENABLE_MODERN_GL)
@@ -513,6 +528,39 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
             case 1003:
                 args->disableLogColours = true;
                 break;
+            case 1005:
+                args->noShaders = true;
+                break;
+            case 1006: {
+                static const char* const modes[] = { "keep", "integer", "crop", "fullscreen" };
+                int found = -1;
+                for (int m = 0; m < 4; m++) if (strcmp(optarg, modes[m]) == 0) found = m;
+                if (found < 0) {
+                    logError("Invalid --aspect value '%s' (expected keep, integer, crop or fullscreen)\n", optarg);
+                    exit(1);
+                }
+                args->aspectMode = found;
+                break;
+            }
+            case 1007:
+                if (strcmp(optarg, "nearest") == 0) args->screenFilterLinear = false;
+                else if (strcmp(optarg, "linear") == 0) args->screenFilterLinear = true;
+                else {
+                    logError("Invalid --filter value '%s' (expected nearest or linear)\n", optarg);
+                    exit(1);
+                }
+                break;
+            case 1008: {
+                // Decimal or 0x-prefixed hex bit mask (see perf_opts.h).
+                char* end = nullptr;
+                unsigned long mask = strtoul(optarg, &end, 0);
+                if (end == optarg || *end != '\0' || mask > PERF_OPT_ALL) {
+                    logError("Invalid --opt value '%s' (expected a bit mask from 0 to %u)\n", optarg, PERF_OPT_ALL);
+                    exit(1);
+                }
+                args->perfOpts = (uint32_t) mask;
+                break;
+            }
             default:
                 printUsage(argv[0]);
                 exit(1);
